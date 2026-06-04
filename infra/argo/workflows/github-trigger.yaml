@@ -1,0 +1,120 @@
+# EventSource: listens for GitHub webhook push events
+apiVersion: argoproj.io/v1alpha1
+kind: EventSource
+metadata:
+  name: github-push
+  namespace: argo
+spec:
+  github:
+    platform-demo-push:
+      owner: "your-username"
+      repository: "platform-demo"
+      webhook:
+        endpoint: /push
+        port: "12000"
+        method: POST
+      events:
+        - push
+      apiToken:
+        name: github-token
+        key: token
+      insecure: false
+      active: true
+      contentType: json
+---
+# Sensor: reacts to the EventSource and submits a Workflow for each service
+apiVersion: argoproj.io/v1alpha1
+kind: Sensor
+metadata:
+  name: github-push-sensor
+  namespace: argo
+spec:
+  dependencies:
+    - name: push-event
+      eventSourceName: github-push
+      eventName: platform-demo-push
+
+  triggers:
+    # Trigger CI for user-service if its files changed
+    - template:
+        name: ci-user-service
+        conditions: "push-event"
+        argoWorkflow:
+          operation: submit
+          source:
+            resource:
+              apiVersion: argoproj.io/v1alpha1
+              kind: Workflow
+              metadata:
+                generateName: ci-user-service-
+                namespace: argo
+              spec:
+                workflowTemplateRef:
+                  name: ci-pipeline
+                arguments:
+                  parameters:
+                    - name: service
+                      value: user-service
+                    - name: revision
+                      value: "{{event.body.head_commit.id}}"
+      parameters:
+        - src:
+            dependencyName: push-event
+            dataKey: body.head_commit.id
+          dest: spec.arguments.parameters.1.value
+
+    # Trigger CI for order-service
+    - template:
+        name: ci-order-service
+        conditions: "push-event"
+        argoWorkflow:
+          operation: submit
+          source:
+            resource:
+              apiVersion: argoproj.io/v1alpha1
+              kind: Workflow
+              metadata:
+                generateName: ci-order-service-
+                namespace: argo
+              spec:
+                workflowTemplateRef:
+                  name: ci-pipeline
+                arguments:
+                  parameters:
+                    - name: service
+                      value: order-service
+                    - name: revision
+                      value: "{{event.body.head_commit.id}}"
+      parameters:
+        - src:
+            dependencyName: push-event
+            dataKey: body.head_commit.id
+          dest: spec.arguments.parameters.1.value
+
+    # Trigger CI for gateway
+    - template:
+        name: ci-gateway
+        conditions: "push-event"
+        argoWorkflow:
+          operation: submit
+          source:
+            resource:
+              apiVersion: argoproj.io/v1alpha1
+              kind: Workflow
+              metadata:
+                generateName: ci-gateway-
+                namespace: argo
+              spec:
+                workflowTemplateRef:
+                  name: ci-pipeline
+                arguments:
+                  parameters:
+                    - name: service
+                      value: gateway
+                    - name: revision
+                      value: "{{event.body.head_commit.id}}"
+      parameters:
+        - src:
+            dependencyName: push-event
+            dataKey: body.head_commit.id
+          dest: spec.arguments.parameters.1.value

@@ -1,0 +1,57 @@
+# Run this once to bootstrap Argo CD onto the cluster.
+# After this, everything else is managed via the Application manifest above.
+#
+# Usage:
+#   kubectl create namespace argocd
+#   kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+#   kubectl apply -f infra/argo/argocd/install.yaml
+
+---
+# ServiceAccount for Argo CD to read/write resources in the platform namespace
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: argocd-manager
+  namespace: argocd
+---
+# ClusterRole — Argo CD needs cluster-wide read + namespace-scoped write
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: argocd-manager
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps", "secrets", "namespaces"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "statefulsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["networking.istio.io"]
+    resources: ["virtualservices", "gateways", "destinationrules"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: argocd-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-manager
+subjects:
+  - kind: ServiceAccount
+    name: argocd-manager
+    namespace: argocd
+---
+# Argo CD ConfigMap — point it at your repo
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-cm
+  namespace: argocd
+data:
+  # Repo is public — no credentials needed. For private repos add a Secret.
+  repositories: |
+    - url: https://github.com/your-username/platform-demo
+  # How often Argo CD polls for changes (webhook is faster but this is a fallback)
+  timeout.reconciliation: 180s

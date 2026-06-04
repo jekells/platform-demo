@@ -1,0 +1,45 @@
+# Argo CD Application for the platform namespace
+# Argo CD watches infra/k8s/ in your repo and syncs any drift automatically
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: platform-demo
+  namespace: argocd
+  # Finalizer ensures Argo CD cleans up k8s resources if the Application is deleted
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+
+  source:
+    repoURL: https://github.com/your-username/platform-demo
+    targetRevision: main
+    # Argo CD watches this folder — any change here triggers a sync
+    path: infra/k8s
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: platform
+
+  syncPolicy:
+    automated:
+      prune: true      # delete k8s resources removed from git
+      selfHeal: true   # revert manual kubectl changes — git is source of truth
+    syncOptions:
+      - CreateNamespace=true
+      - PrunePropagationPolicy=foreground
+      - PruneLast=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m
+
+  # Health checks Argo CD uses to determine if a sync succeeded
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        # Ignore autoscaler-driven replica count changes — same idea as the Terraform lifecycle block
+        - /spec/replicas
