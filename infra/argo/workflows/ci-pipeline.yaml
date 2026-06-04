@@ -1,0 +1,199 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: ci-pipeline
+  namespace: argo
+spec:
+  entrypoint: ci
+  # Shared volume so steps can pass files between each other (e.g. the built image digest)
+  volumeClaimTemplates:
+    - metadata:
+        name: workspace
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+
+  # Arguments passed in by the webhook / EventSource trigger
+  arguments:
+    parameters:
+      - name: repo-url
+        value: "https://github.com/your-username/platform-demo"
+      - name: revision
+        value: "main"
+      - name: service
+        value: "user-service"   # overridden per-trigger
+      - name: acr-registry
+        value: "platformdemodevacr.azurecr.io"
+
+  templates:
+
+    # ── Entrypoint: runs steps in sequence ─────────────────────────────────────
+    - name: ci
+      steps:
+        - - name: clone
+            template: git-clone
+            arguments:
+              parameters:
+                - name: repo-url
+                  value: "{{workflow.parameters.repo-url}}"
+                - name: revision
+                  value: "{{workflow.parameters.revision}}"
+
+        - - name: lint
+            template: go-lint
+            arguments:
+              parameters:
+                - name: service
+                  value: "{{workflow.parameters.service}}"
+
+        - - name: test
+            template: go-test
+            arguments:
+              parameters:
+                - name: service
+                  value: "{{workflow.parameters.service}}"
+
+        - - name: build-and-push
+            template: docker-build-push
+            arguments:
+              parameters:
+                - name: service
+                  value: "{{workflow.parameters.service}}"
+                - name: acr-registry
+                  value: "{{workflow.parameters.acr-registry}}"
+                - name: image-tag
+                  value: "{{workflow.parameters.revision}}"
+
+        - - name: update-image-tag
+            template: update-k8s-manifest
+            arguments:
+              parameters:
+                - name: service
+                  value: "{{workflow.parameters.service}}"
+                - name: acr-registry
+                  value: "{{workflow.parameters.acr-registry}}"
+                - name: image-tag
+                  value: "{{workflow.parameters.revision}}"
+
+    # ── Step: git clone ────────────────────────────────────────────────────────
+    - name: git-clone
+      inputs:
+        parameters:
+          - name: repo-url
+          - name: revision
+      container:
+        image: alpine/git:2.43.0
+        command: [sh, -c]
+        args:
+          - |
+            git clone {{inputs.parameters.repo-url}} /workspace/src
+            cd /workspace/src
+            git checkout {{inputs.parameters.revision}}
+        volumeMounts:
+          - name: workspace
+            mountPath: /workspace
+
+    # ── Step: go lint ──────────────────────────────────────────────────────────
+    - name: go-lint
+      inputs:
+        parameters:
+          - name: service
+      container:
+        image: golangci/golangci-lint:v1.57
+        command: [sh, -c]
+        args:
+          - |
+            cd /workspace/src/{{inputs.parameters.service}}
+            golangci-lint run ./...
+        volumeMounts:
+          - name: workspace
+            mountPath: /workspace
+
+    # ── Step: go test ──────────────────────────────────────────────────────────
+    - name: go-test
+      inputs:
+        parameters:
+          - name: service
+      container:
+        image: golang:1.22-alpine
+        command: [sh, -c]
+        args:
+          - |
+            cd /workspace/src/{{inputs.parameters.service}}
+            go test ./... -v -race -coverprofile=/workspace/coverage.out
+            go tool cover -func=/workspace/coverage.out
+        volumeMounts:
+          - name: workspace
+            mountPath: /workspace
+
+    # ── Step: docker build + push to ACR ──────────────────────────────────────
+    # Uses Kaniko — builds Docker images inside Kubernetes without Docker daemon
+    - name: docker-build-push
+      inputs:
+        parameters:
+          - name: service
+          - name: acr-registry
+          - name: image-tag
+      container:
+        image: gcr.io/kaniko-project/executor:v1.21.0
+        args:
+          - "--context=/workspace/src/{{inputs.parameters.service}}"
+          - "--dockerfile=/workspace/src/{{inputs.parameters.service}}/Dockerfile"
+          - "--destination={{inputs.parameters.acr-registry}}/{{inputs.parameters.service}}:{{inputs.parameters.image-tag}}"
+          - "--destination={{inputs.parameters.acr-registry}}/{{inputs.parameters.service}}:latest"
+          - "--cache=true"
+          - "--cache-repo={{inputs.parameters.acr-registry}}/cache"
+        volumeMounts:
+          - name: workspace
+            mountPath: /workspace
+          # Kaniko uses this to authenticate with ACR via workload identity
+          - name: acr-credentials
+            mountPath: /kaniko/.docker
+      volumes:
+        - name: acr-credentials
+          secret:
+            secretName: acr-credentials
+            items:
+              - key: .dockerconfigjson
+                path: config.json
+
+    # ── Step: patch the k8s manifest with the new image tag ───────────────────
+    # This is what triggers Argo CD to detect a diff and sync
+    - name: update-k8s-manifest
+      inputs:
+        parameters:
+          - name: service
+          - name: acr-registry
+          - name: image-tag
+      container:
+        image: alpine/git:2.43.0
+        command: [sh, -c]
+        args:
+          - |
+            apk add --no-cache sed
+
+            cd /workspace/src
+
+            NEW_IMAGE="{{inputs.parameters.acr-registry}}/{{inputs.parameters.service}}:{{inputs.parameters.image-tag}}"
+
+            sed -i "s|image: .*/{{inputs.parameters.service}}:.*|image: $NEW_IMAGE|g" \
+              infra/k8s/{{inputs.parameters.service}}/deployment.yaml
+
+            git config user.email "ci@platform-demo.dev"
+            git config user.name "CI Pipeline"
+            git add infra/k8s/{{inputs.parameters.service}}/deployment.yaml
+            git commit -m "ci: update {{inputs.parameters.service}} image to {{inputs.parameters.image-tag}}"
+            git push origin main
+        volumeMounts:
+          - name: workspace
+            mountPath: /workspace
+        env:
+          - name: GIT_AUTHOR_NAME
+            value: "CI Pipeline"
+          - name: GITHUB_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: github-token
+                key: token
